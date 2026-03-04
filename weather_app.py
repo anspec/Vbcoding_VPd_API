@@ -1,243 +1,145 @@
 import os
-import json
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from typing import Any
 
 import requests
 from dotenv import load_dotenv
 
 load_dotenv()
-API_WEATHER_KEY = (os.getenv("API_WEATHER_KEY") or "").strip()
-REQUEST_TIMEOUT_SECONDS = 20
+
+WEATHER_API_KEY = ((os.getenv("OW_API_KEY") or os.getenv("API_WEATHER_KEY")) or "").strip()
+BASE_URL = "https://api.openweathermap.org"
+REQUEST_TIMEOUT = 20
 MAX_RETRIES = 3
+RETRY_DELAYS = [1, 2, 4]
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-CACHE_MAX_AGE = timedelta(hours=3)
-CACHE_FILE = Path(__file__).with_name("weather_cache.json")
 
 
-class NetworkFetchError(Exception):
-    pass
+def _api_error(message: str) -> dict[str, str]:
+    return {"error": message}
 
 
-def request_with_retries(url: str, params: dict | None = None) -> requests.Response:
+def _request_json(path: str, params: dict[str, Any]) -> tuple[dict | list | None, str | None]:
+    if not WEATHER_API_KEY:
+        return None, "Не задан OW_API_KEY (или API_WEATHER_KEY) в .env"
+
+    url = f"{BASE_URL}{path}"
+    merged_params = dict(params)
+    merged_params["appid"] = WEATHER_API_KEY
+
     for attempt in range(MAX_RETRIES + 1):
         try:
-            response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-        except (requests.ConnectionError, requests.Timeout) as error:
+            response = requests.get(url, params=merged_params, timeout=REQUEST_TIMEOUT)
+        except requests.RequestException:
             if attempt < MAX_RETRIES:
-                delay = 2 ** attempt
-                print(f"Временная сетевая ошибка: {error}. Повтор через {delay}с...")
-                time.sleep(delay)
+                time.sleep(RETRY_DELAYS[attempt])
                 continue
-            raise NetworkFetchError(str(error)) from error
+            return None, "Сетевая ошибка при обращении к API погоды"
 
-        if response.status_code in RETRYABLE_STATUS_CODES:
-            if attempt < MAX_RETRIES:
-                delay = 2 ** attempt
-                print(
-                    f"Временная ошибка API ({response.status_code}). "
-                    f"Повтор через {delay}с..."
-                )
-                time.sleep(delay)
-                continue
-            raise NetworkFetchError(f"Временная ошибка API: {response.status_code}")
-
-        return response
-
-    raise NetworkFetchError("Не удалось получить ответ от сервиса")
-
-
-def save_cache(city: str, lat: float, lon: float, weather: dict) -> None:
-    payload = {
-        "city": city,
-        "lat": lat,
-        "lon": lon,
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "weather": weather,
-    }
-    try:
-        CACHE_FILE.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-    except OSError as error:
-        print(f"Не удалось сохранить кэш: {error}")
-
-
-def load_fresh_cache() -> dict | None:
-    if not CACHE_FILE.exists():
-        return None
-
-    try:
-        cached = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-    fetched_at_raw = cached.get("fetched_at")
-    if not isinstance(fetched_at_raw, str):
-        return None
-
-    try:
-        fetched_at = datetime.fromisoformat(fetched_at_raw)
-    except ValueError:
-        return None
-
-    if fetched_at.tzinfo is None:
-        fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-
-    if datetime.now(timezone.utc) - fetched_at > CACHE_MAX_AGE:
-        return None
-
-    weather = cached.get("weather")
-    if not isinstance(weather, dict):
-        return None
-
-    return cached
-
-
-def print_weather_line(city: str, weather: dict, from_cache: bool = False) -> None:
-    temperature = weather.get("main", {}).get("temp")
-    description = weather.get("weather", [{}])[0].get("description", "без описания")
-    if temperature is None:
-        print("Не удалось получить температуру из ответа API")
-        return
-
-    suffix = " [из кэша]" if from_cache else ""
-    print(f"Погода в {city}: {temperature:.1f}°C, {description}{suffix}")
-
-
-def try_show_cached_weather() -> dict | None:
-    cached = load_fresh_cache()
-    if cached is None:
-        print("Свежий кэш недоступен (старше 3 часов или отсутствует).")
-        return None
-
-    answer = input("Сетевая ошибка. Показать данные из кэша? (y/n): ").strip().lower()
-    if answer not in {"y", "yes", "д", "да"}:
-        return None
-
-    city = str(cached.get("city") or f"{cached.get('lat')}, {cached.get('lon')}")
-    weather = cached.get("weather")
-    if not isinstance(weather, dict):
-        return None
-
-    print_weather_line(city, weather, from_cache=True)
-    return weather
-
-
-def get_coordinates(city: str) -> tuple[float, float] | None:
-    if not API_WEATHER_KEY:
-        print("Переменная API_WEATHER_KEY не задана в .env")
-        return None
-
-    url = "https://api.openweathermap.org/geo/1.0/direct"
-    params = {
-        "q": city,
-        "limit": 1,
-        "appid": API_WEATHER_KEY,
-    }
-
-    try:
-        response = request_with_retries(url, params=params)
-    except NetworkFetchError:
-        raise
-
-    if response.status_code != 200:
-        print(f"Ошибка geocoding API: {response.status_code}")
-        return None
-
-    locations = response.json()
-    if not locations:
-        print(f"Город '{city}' не найден")
-        return None
-
-    return locations[0]["lat"], locations[0]["lon"]
-
-
-def get_current_weather(
-    city: str | None = None,
-    latitude: float | None = None,
-    longitude: float | None = None,
-) -> dict | None:
-    try:
-        if city:
-            coordinates = get_coordinates(city)
-            if coordinates is None:
-                return None
-            latitude, longitude = coordinates
-            city_label = city
-        elif latitude is not None and longitude is not None:
-            city_label = f"{latitude}, {longitude}"
-        else:
-            print("Не указан город или координаты")
-            return None
-
-        weather = get_weather_by_coordinates(latitude, longitude)
-    except NetworkFetchError as error:
-        print(f"Сетевая ошибка: {error}")
-        return try_show_cached_weather()
-
-    if weather is None:
-        print("Не удалось получить погоду")
-        return None
-
-    print_weather_line(city_label, weather)
-    save_cache(city_label, latitude, longitude, weather)
-    return weather
-
-
-def get_weather_by_coordinates(latitude: float, longitude: float) -> dict | None:
-    if not API_WEATHER_KEY:
-        print("Переменная API_WEATHER_KEY не задана в .env")
-        return None
-
-    url = f"https://api.openweathermap.org/data/2.5/weather?lat={latitude}&lon={longitude}&appid={API_WEATHER_KEY}&units=metric&lang=ru"
-
-    try:
-        response = request_with_retries(url)
-    except NetworkFetchError:
-        raise
-
-    if response.status_code == 200:
-        return response.json()
-    print(f"Ошибка weather API: {response.status_code}")
-    return None
-
-
-def cli_main() -> None:
-    while True:
-        print("\n1 — по городу")
-        print("2 — по координатам")
-        print("0 — выход")
-        mode = input("Выберите режим (0/1/2): ").strip()
-
-        if mode == "0":
-            print("Выход.")
-            return
-
-        if mode == "1":
-            city = input("Введите город: ").strip()
-            if not city:
-                print("Город не введен")
-                continue
-            get_current_weather(city=city)
+        if response.status_code in RETRYABLE_STATUS_CODES and attempt < MAX_RETRIES:
+            time.sleep(RETRY_DELAYS[attempt])
             continue
 
-        if mode == "2":
-            raw_lat = input("Введите широту (lat): ").strip()
-            raw_lon = input("Введите долготу (lon): ").strip()
-            try:
-                lat = float(raw_lat)
-                lon = float(raw_lon)
-            except ValueError:
-                print("Координаты должны быть числами")
-                continue
-            get_current_weather(latitude=lat, longitude=lon)
-            continue
+        if response.status_code != 200:
+            if response.status_code == 429:
+                return None, "Сервис погоды временно перегружен (429), попробуйте позже"
+            return None, f"Ошибка API погоды ({response.status_code})"
 
-        print("Неизвестный режим. Используйте 0, 1 или 2.")
+        try:
+            payload = response.json()
+        except ValueError:
+            return None, "Некорректный ответ API погоды"
+        return payload, None
+
+    return None, "Не удалось получить ответ от API погоды"
 
 
-if __name__ == "__main__":
-    cli_main()
+def get_coordinates(city: str, limit: int = 1) -> tuple[float, float] | None:
+    payload, error = _request_json(
+        "/geo/1.0/direct",
+        {"q": city, "limit": limit, "lang": "ru"},
+    )
+    if error or not isinstance(payload, list) or not payload:
+        return None
+
+    location = payload[0]
+    lat = location.get("lat")
+    lon = location.get("lon")
+    if lat is None or lon is None:
+        return None
+    return float(lat), float(lon)
+
+
+def get_current_weather(lat: float, lon: float) -> dict:
+    payload, error = _request_json(
+        "/data/2.5/weather",
+        {"lat": lat, "lon": lon, "units": "metric", "lang": "ru"},
+    )
+    if error:
+        return _api_error(error)
+    if not isinstance(payload, dict):
+        return _api_error("Пустой ответ о текущей погоде")
+    return payload
+
+
+def get_forecast_5d3h(lat: float, lon: float) -> list[dict]:
+    payload, error = _request_json(
+        "/data/2.5/forecast",
+        {"lat": lat, "lon": lon, "units": "metric", "lang": "ru"},
+    )
+    if error or not isinstance(payload, dict):
+        return []
+
+    forecast = payload.get("list")
+    if not isinstance(forecast, list):
+        return []
+    return [item for item in forecast if isinstance(item, dict)]
+
+
+def get_air_pollution(lat: float, lon: float) -> dict:
+    payload, error = _request_json("/data/2.5/air_pollution", {"lat": lat, "lon": lon})
+    if error:
+        return _api_error(error)
+    if not isinstance(payload, dict):
+        return _api_error("Пустой ответ по качеству воздуха")
+
+    items = payload.get("list")
+    if not isinstance(items, list) or not items:
+        return _api_error("Нет данных по качеству воздуха")
+
+    first = items[0]
+    if not isinstance(first, dict):
+        return _api_error("Некорректный формат данных качества воздуха")
+    return first.get("components") or {}
+
+
+def analyze_air_pollution(components: dict, extended: bool = False) -> dict:
+    if not isinstance(components, dict) or not components:
+        return {"status": "Нет данных", "details": {}}
+
+    # Простая эвристика по PM2.5 и PM10 для RU-статуса.
+    pm25 = float(components.get("pm2_5", 0.0))
+    pm10 = float(components.get("pm10", 0.0))
+
+    if pm25 <= 12 and pm10 <= 20:
+        status = "Хорошее"
+    elif pm25 <= 35 and pm10 <= 50:
+        status = "Умеренное"
+    elif pm25 <= 55 and pm10 <= 100:
+        status = "Неблагоприятное для чувствительных групп"
+    else:
+        status = "Неблагоприятное"
+
+    result: dict[str, Any] = {"status": status}
+    if extended:
+        result["details"] = {
+            "co": components.get("co"),
+            "no": components.get("no"),
+            "no2": components.get("no2"),
+            "o3": components.get("o3"),
+            "so2": components.get("so2"),
+            "pm2_5": components.get("pm2_5"),
+            "pm10": components.get("pm10"),
+            "nh3": components.get("nh3"),
+        }
+    return result
